@@ -711,6 +711,11 @@ static void mount_vendor_partitions(void)
 	/* Android's /mnt/vendor/mdota: GPT name is slot-suffixed (mcf_ota_a) */
 	static const char *const mdota[] = { "mcf_ota_a", "mcf_ota_b", "mdota",
 					     NULL };
+	/* stock ccci_mdinit's S: drive -> /mnt/vendor/nvcfg: the modem's own
+	 * NV item store (mdota/nv/<decimal-lid>_<idx>, rewritten every boot) */
+	static const char *const nvcfg[] = { "nvcfg", NULL };
+	/* O: drive -> /mnt/vendor/md_sec */
+	static const char *const md_sec[] = { "md_sec", NULL };
 	int ok = 0;
 
 	mkdir("/newroot/mnt", 0755);
@@ -719,11 +724,14 @@ static void mount_vendor_partitions(void)
 	ok += mount_vendor_one(protect_f, "protect_f") == 0;
 	ok += mount_vendor_one(protect_s, "protect_s") == 0;
 	ok += mount_vendor_one(mdota, "mdota") == 0;
+	ok += mount_vendor_one(nvcfg, "nvcfg") == 0;
+	ok += mount_vendor_one(md_sec, "md_sec") == 0;
 	if (access("/newroot/mnt/vendor/nvdata/md", F_OK) != 0)
 		klog("fs: nvdata partition has no /md tree");
 	if (access("/newroot/mnt/vendor/protect_f/md", F_OK) != 0)
 		klog("fs: protect_f partition has no /md tree");
-	klogf("fs: vendor partitions mounted: %d/4 (CCCI FS X:/Z:/T:)", ok);
+	klogf("fs: vendor partitions mounted: %d/6 (CCCI FS X:/Y:/Z:/T:/S:/O:)",
+	      ok);
 }
 
 /* ---- main ------------------------------------------------------------ */
