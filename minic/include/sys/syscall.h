@@ -3,6 +3,7 @@
 #ifndef _MINIC_SYS_SYSCALL_H
 #define _MINIC_SYS_SYSCALL_H
 
+#define SYS_openat       56
 #define SYS_finit_module 273
 
 long syscall(long nr, ...);

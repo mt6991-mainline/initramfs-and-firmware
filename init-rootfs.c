@@ -438,9 +438,128 @@ static void switch_root_to(const char *dev)
 #define CCCI_IOC_DO_START_MD	0x430D		/* _IO('C', 13)  */
 #define CCCI_IOC_DO_STOP_MD	0x430C		/* _IO('C', 12)  */
 #define CCCI_IOC_GET_MD_STATE	0x80044301	/* _IOR('C', 1, unsigned int) */
+#define CCCI_IOC_GET_CCB_CONFIG_LENGTH	0x8004433f
+#define CCCI_IOC_GET_CCB_CONFIG		0xc0184340
+#define CCCI_IOC_CCB_CTRL_INFO		0xc0104347
 
 #define MD_STATE_INVALID	0
+#define MD_STATE_READY		2
 #define MD_STATE_EXCEPTION	3
+
+/* eccci/inc/ccci_core.h and eccci/port/port_smem.h, MT6991. */
+struct ccb_config {
+	uint32_t user_id;
+	uint8_t core_id;
+	uint32_t dl_page, ul_page, dl_size, ul_size;
+};
+
+struct ccb_ctrl_info {
+	uint32_t user_id, offset, address, length;
+};
+
+struct ccb_ring {
+	uint32_t guard, alloc, free, read, write, page, size, end;
+};
+
+struct ccb_header {
+	struct ccb_ring dl, ul;
+};
+
+_Static_assert(sizeof(struct ccb_config) == 24, "CCB config ioctl ABI");
+_Static_assert(sizeof(struct ccb_ctrl_info) == 16, "CCB control ioctl ABI");
+_Static_assert(sizeof(struct ccb_header) == 64, "CCB header ABI");
+
+#define CCB_CTRL_BYTES	4096U
+#define CCB_GUARD_END	0xeeff0011U
+
+static int ccb_valid_size(uint32_t page, uint32_t size)
+{
+	return page && !(page & 31) && size && !(size % page);
+}
+
+static void ccb_init_ring(volatile struct ccb_ring *ring, uint32_t page,
+			  uint32_t size)
+{
+	/* Noncached device mapping: aligned word accesses only. The MD
+	 * sets the leading guard when it takes ownership of the ring. */
+	ring->guard = 0;
+	ring->alloc = 0;
+	ring->free = 0;
+	ring->read = 0;
+	ring->write = 0;
+	ring->page = page;
+	ring->size = size;
+	ring->end = CCB_GUARD_END;
+}
+
+static int ccb_sizes_match(const volatile struct ccb_header *h,
+			   const struct ccb_config *cfg)
+{
+	return h->dl.page == cfg->dl_page && h->dl.size == cfg->dl_size &&
+	       h->ul.page == cfg->ul_page && h->ul.size == cfg->ul_size;
+}
+
+/* Run once before the first START. A warm reset can preserve valid sizes
+ * but also stale queue indices. Never reinitialize a running MD's rings. */
+static int mdinit_ccb(int fd)
+{
+	struct ccb_config cfg[CCB_CTRL_BYTES / sizeof(struct ccb_header)] = { 0 };
+	volatile struct ccb_header *headers;
+	uint32_t n = 0, i, users = 0, before = 0, verified = 0;
+	void *map;
+
+	if (ioctl(fd, CCCI_IOC_GET_CCB_CONFIG_LENGTH, &n) < 0 ||
+	    !n || n > sizeof(cfg) / sizeof(cfg[0])) {
+		klogf("mdinit: invalid CCB count %u", n);
+		return -1;
+	}
+	/* Validate the complete table before modifying shared memory. The
+	 * driver replaces the input index with the owner ID (DHL/MDM/META). */
+	for (i = 0; i < n; i++) {
+		cfg[i].user_id = i;
+		if (ioctl(fd, CCCI_IOC_GET_CCB_CONFIG, &cfg[i]) < 0 ||
+		    !ccb_valid_size(cfg[i].dl_page, cfg[i].dl_size) ||
+		    !ccb_valid_size(cfg[i].ul_page, cfg[i].ul_size)) {
+			klogf("mdinit: invalid CCB config %u", i);
+			return -1;
+		}
+		if (!i || cfg[i].user_id != cfg[i - 1].user_id) {
+			struct ccb_ctrl_info info = { .user_id = cfg[i].user_id };
+
+			/* CTRL_INFO also marks each user CCB_USER_OK. */
+			if (info.user_id != users ||
+			    ioctl(fd, CCCI_IOC_CCB_CTRL_INFO, &info) < 0 ||
+			    info.offset != i || info.length != CCB_CTRL_BYTES) {
+				klogf("mdinit: bad CCB user %u offset=%u len=%u",
+				      cfg[i].user_id, info.offset, info.length);
+				return -1;
+			}
+			users++;
+		}
+	}
+	map = mmap(NULL, CCB_CTRL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) {
+		klogf("mdinit: CCB mmap failed: %s", strerror(errno));
+		return -1;
+	}
+	headers = map;
+	for (i = 0; i < n; i++) {
+		before += ccb_sizes_match(&headers[i], &cfg[i]);
+		ccb_init_ring(&headers[i].dl, cfg[i].dl_page, cfg[i].dl_size);
+		ccb_init_ring(&headers[i].ul, cfg[i].ul_page, cfg[i].ul_size);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (i = 0; i < n; i++) {
+		if (ccb_sizes_match(&headers[i], &cfg[i]) &&
+		    headers[i].dl.end == CCB_GUARD_END &&
+		    headers[i].ul.end == CCB_GUARD_END)
+			verified++;
+	}
+	munmap(map, CCB_CTRL_BYTES);
+	klogf("mdinit: CCB pre-START users=%u sizes_before=%u written=%u verified=%u",
+	      users, before, n, verified);
+	return verified == n ? 0 : -1;
+}
 
 /*
  * After an exception the FSM parks in CCCI_FSM_EXCEPTION, and
@@ -454,6 +573,7 @@ static void switch_root_to(const char *dev)
  * exception dump is never cut short.
  */
 #define EE_RESTART_POLLS	3	/* x2 s of EXCEPTION before restarting */
+#define MD_BOOT_RETRIES		2	/* bound early exception loops */
 
 static void mdinit_restart(int fd, unsigned int *last)
 {
@@ -489,28 +609,50 @@ static void mdinit_restart(int fd, unsigned int *last)
 static void mdinit_launcher(void)
 {
 	pid_t pid;
-	int fd;
+	int dev_fd, fd, ccb_fd;
 	unsigned int state = 0;
 	unsigned int last = ~0U;
-	int ex_cnt = 0;
+	int ex_cnt = 0, retries = 0, ready_polls = 0;
 
-	pid = fork();
-	if (pid < 0) {
-		klogf("mdinit: fork failed: %s", strerror(errno));
+	/* Keep /dev reachable after PID 1 moves the mount into the new root. */
+	dev_fd = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dev_fd < 0) {
+		klogf("mdinit: open /dev failed: %s", strerror(errno));
 		return;
 	}
-	if (pid != 0)
+	pid = fork();
+	if (pid != 0) {
+		if (pid < 0)
+			klogf("mdinit: fork failed: %s", strerror(errno));
+		close(dev_fd);
 		return;		/* parent keeps booting */
+	}
 
 	setsid();
 	prctl(PR_SET_NAME, "ccci_mdinit", 0, 0, 0);
 
-	fd = open("/dev/ccci_monitor", O_RDWR | O_NOCTTY);
-	if (fd < 0) {
-		klogf("mdinit: open /dev/ccci_monitor failed: %s",
-		      strerror(errno));
-		_exit(0);
+	/* Open the single-instance monitor in its sole owner. Its release
+	 * path stops the modem, so keep it open for the daemon's lifetime. */
+	ccb_fd = (int)syscall(SYS_openat, dev_fd, "ccci_ccb_ctrl",
+			      O_RDWR | O_CLOEXEC, 0);
+	if (ccb_fd < 0) {
+		klogf("mdinit: open /dev/ccci_ccb_ctrl failed: %s", strerror(errno));
+		_exit(1);
 	}
+	fd = (int)syscall(SYS_openat, dev_fd, "ccci_monitor",
+			  O_RDWR | O_NOCTTY | O_CLOEXEC, 0);
+	if (fd < 0) {
+		klogf("mdinit: open /dev/ccci_monitor failed: %s", strerror(errno));
+		_exit(1);
+	}
+	close(dev_fd);
+
+	if (ioctl(fd, CCCI_IOC_GET_MD_STATE, &state) < 0 ||
+	    state != MD_STATE_INVALID || mdinit_ccb(ccb_fd) < 0) {
+		klogf("mdinit: CCB setup failed, skipping START (state=%u)", state);
+		_exit(1);
+	}
+	close(ccb_fd);
 
 	if (ioctl(fd, CCCI_IOC_DO_START_MD, 0) < 0)
 		klogf("mdinit: DO_START_MD failed: %s", strerror(errno));
@@ -519,14 +661,28 @@ static void mdinit_launcher(void)
 
 	for (;;) {
 		sleep(2);
-		if (ioctl(fd, CCCI_IOC_GET_MD_STATE, &state) == 0 &&
-		    state != last) {
+		if (ioctl(fd, CCCI_IOC_GET_MD_STATE, &state) < 0)
+			continue;
+		if (state != last) {
 			klogf("mdinit: md state=%u", state);
 			last = state;
 		}
+		/* Do not keep cycling STOP/START on an early boot assertion.
+		 * Re-arm recovery only after three consecutive READY samples. */
+		if (state != MD_STATE_READY)
+			ready_polls = 0;
+		else if (ready_polls < 3 && ++ready_polls == 3)
+			retries = 0;
 		if (state == MD_STATE_EXCEPTION) {
+			if (retries >= MD_BOOT_RETRIES) {
+				if (!ex_cnt)
+					klog("mdinit: repeated early exceptions, suspending restarts");
+				ex_cnt = 1;
+				continue;
+			}
 			if (++ex_cnt >= EE_RESTART_POLLS) {
 				ex_cnt = 0;
+				retries++;
 				mdinit_restart(fd, &last);
 			}
 		} else
